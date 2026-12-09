@@ -10,13 +10,18 @@ from massecuite_grad.brix_mask_align.service import BrixMaskAligner
 from massecuite_grad.crystal_merge_core.service import CrystalMergeEngine
 from massecuite_grad.falsegrain_gate.service import FalseGrainGate
 from massecuite_grad.pan_audit_check.service import PanCalibrationWorkbench
-from massecuite_grad.pan_lot_intake.contracts import IntakeWindowPolicy, PanReading
+from massecuite_grad.pan_lot_intake.contracts import IntakeWindowPolicy, PanReading, canonical_pan_key
 from massecuite_grad.pan_lot_intake.service import PanLotIngestor
+from massecuite_grad.pan_shard_collect import (
+    ShardContributionBounds,
+    ShardSessionManager,
+    ShardSessionVoidedError,
+)
 from massecuite_grad.sugar_rule_wal.contracts import FrozenVersionError, RuleProfile
 from massecuite_grad.sugar_rule_wal.service import SugarRuleLedger
 from massecuite_grad.syrup_grad_sched.service import SyrupGradScheduler
 
-from .contracts import FaultReplaySummary, FiveWayParityReport, LinearBenchReport
+from .contracts import FaultReplaySummary, FiveWayParityReport, LinearBenchReport, ShardSessionReplaySummary
 
 
 class BrixReplayVerifier:
@@ -218,4 +223,176 @@ class BrixReplayVerifier:
             quarantined_pans=out1.reconciliation.quarantined_pans,
             frozen_batches_after_rollback=rb.frozen_batches,
             stale_commit_blocked=stale_blocked, retracted_pan_isolated=retracted_isolated,
+        )
+
+    @staticmethod
+    def _peak_memory_kb(fn) -> float:
+        tracemalloc.start()
+        try:
+            fn()
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return peak_bytes / 1024.0
+
+    def run_shard_session_replay(
+        self, *, items: int = 1200, batch_size: int = 56, shard_count: int = 6, seed: int = 23,
+        throughput_budget: float = 3.0, memory_budget: float = 3.0,
+    ) -> ShardSessionReplaySummary:
+        """Replays sharded brix reporting vs whole-pan direct reporting.
+
+        Verifies: idempotent shard retries, out-of-order continuation, tail
+        padding, out-of-window rejection, rollback voiding of unposted shards,
+        guidance gating (send early only when missing shards cannot flip the
+        seeding decision), and production time/peak-memory budgets.
+        """
+        base_ts = 1_700_000_000_000
+        window_start, window_end = base_ts, base_ts + items * 120
+        readings = self.generate_synthetic_lot(item_count=items, seed=seed, base_ts_ms=base_ts)
+        junk = [
+            PanReading("PAN-A1", "LOT-FUTURE", window_end + 99_999, 77.0, 68.0, 1.1, 35.0, -84.0, 0.4, 1.0, seq_no=items + 1),
+            PanReading("PAN-B1", "LOT-EXPIRED", window_start - 60_000, 77.0, 68.0, 1.1, 35.0, -84.0, 0.4, 1.0, seq_no=items + 2),
+        ]
+        full_stream = list(readings) + junk
+
+        ordered = sorted(readings, key=canonical_pan_key)
+        quota, remainder = divmod(len(ordered), shard_count)
+        shards: list[list[PanReading]] = []
+        offset = 0
+        for idx in range(shard_count):
+            size = quota + (1 if idx < remainder else 0)
+            shards.append(list(ordered[offset : offset + size]))
+            offset += size
+        keys = [f"shard-{idx}" for idx in range(shard_count)]
+        payloads: dict[str, list[PanReading]] = {k: list(s) for k, s in zip(keys, shards)}
+        payloads[keys[0]] = payloads[keys[0]] + junk  # out-of-window readings ride a shard
+        max_shard_slots = max(len(s) for s in shards)
+
+        ledger = SugarRuleLedger(":memory:")
+        wb = PanCalibrationWorkbench(ledger)
+        mgr = ShardSessionManager(wb)
+        ledger_direct = SugarRuleLedger(":memory:")
+        wb_direct = PanCalibrationWorkbench(ledger_direct)
+        try:
+            t0 = time.perf_counter()
+            mgr.open_session(
+                batch_id="S-MAIN", shard_keys=keys,
+                window_start_ms=window_start, window_end_ms=window_end,
+                batch_size=batch_size, seeding_threshold=0.0,
+                bounds=ShardContributionBounds(
+                    max_slots_per_shard=max_shard_slots,
+                    max_slot_weight=2.0, target_min=-50.0, target_max=50.0,
+                ),
+            )
+            offer_order = list(keys)
+            random.Random(seed + 1).shuffle(offer_order)  # out-of-order continuation
+            head, tail = offer_order[: max(1, shard_count - 2)], offer_order[max(1, shard_count - 2) :]
+            for key in head:
+                mgr.offer_shard("S-MAIN", key, payloads[key])
+            dup_receipt = mgr.offer_shard("S-MAIN", head[0], payloads[head[0]])  # retry: no-op
+            g0 = mgr.guidance("S-MAIN")
+            g_wait = mgr.guidance("S-MAIN", threshold=g0.statistic)
+            g_early = mgr.guidance("S-MAIN", threshold=g0.statistic - 100.0)
+            for key in tail:
+                mgr.offer_shard("S-MAIN", key, payloads[key])
+            g_final = mgr.guidance("S-MAIN", threshold=g0.statistic - 100.0)
+            fin = mgr.finalize("S-MAIN")
+            shard_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            snap = mgr.session_snapshot("S-MAIN")
+
+            t1 = time.perf_counter()
+            out_direct = wb_direct.submit_pan_batch(
+                batch_id="S-DIRECT", raw_records=full_stream,
+                window_start_ms=window_start, window_end_ms=window_end, batch_size=batch_size,
+            )
+            direct_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+
+            weight_max_diff = max(
+                [abs(a - b) for a, b in zip(fin.post_weights, out_direct.post_weights)]
+                + [abs(fin.post_bias - out_direct.post_bias)]
+            )
+
+            # Rule rollback must immediately void the unposted stale-version session.
+            ledger.publish_rule_version("pan-seed-v2", base_lr=0.12)
+            mgr.open_session(
+                batch_id="S-PENDING", shard_keys=("p0", "p1"),
+                window_start_ms=window_start, window_end_ms=window_end, batch_size=batch_size,
+            )
+            mgr.offer_shard("S-PENDING", "p0", shards[0])
+            mgr.rollback_policy(target_version="pan-seed-v1", reason="shard_replay_rollback")
+            # White-box check: rollback itself voided the session, not a later lazy refresh.
+            rollback_voided_pending = mgr._sessions["S-PENDING"].status == "voided"
+            voided_offer_blocked = False
+            try:
+                mgr.offer_shard("S-PENDING", "p1", shards[1])
+            except ShardSessionVoidedError:
+                voided_offer_blocked = True
+        finally:
+            wb.close()
+            wb_direct.close()
+
+        def _shard_pass() -> None:
+            ledger_m = SugarRuleLedger(":memory:")
+            mgr_m = ShardSessionManager(PanCalibrationWorkbench(ledger_m))
+            try:
+                mgr_m.open_session(
+                    batch_id="S-MEM", shard_keys=keys,
+                    window_start_ms=window_start, window_end_ms=window_end, batch_size=batch_size,
+                )
+                for key in keys:
+                    mgr_m.offer_shard("S-MEM", key, payloads[key])
+                mgr_m.finalize("S-MEM")
+            finally:
+                mgr_m.close()
+
+        def _direct_pass() -> None:
+            ledger_d = SugarRuleLedger(":memory:")
+            wb_d = PanCalibrationWorkbench(ledger_d)
+            try:
+                wb_d.submit_pan_batch(
+                    batch_id="D-MEM", raw_records=full_stream,
+                    window_start_ms=window_start, window_end_ms=window_end, batch_size=batch_size,
+                )
+            finally:
+                wb_d.close()
+
+        shard_peak_kb = self._peak_memory_kb(_shard_pass)
+        direct_peak_kb = self._peak_memory_kb(_direct_pass)
+        throughput_budget_ok = shard_elapsed_ms <= max(1.0, direct_elapsed_ms * throughput_budget)
+        memory_budget_ok = shard_peak_kb <= direct_peak_kb * memory_budget + 512.0
+
+        early_guidance_consistent = (
+            g_early.action == "send_early"
+            and g_final.action == "send_early"
+            and g_early.seed_decision == g_final.seed_decision
+        )
+        passed = bool(
+            dup_receipt.status == "duplicate"
+            and snap.accepted_records == items
+            and snap.rejected_window_records == len(junk)
+            and fin.outcome.reconciliation.pad_slots_masked > 0
+            and weight_max_diff <= 1e-9
+            and early_guidance_consistent
+            and g_wait.action == "wait_complete"
+            and rollback_voided_pending
+            and voided_offer_blocked
+            and throughput_budget_ok
+            and memory_budget_ok
+        )
+        return ShardSessionReplaySummary(
+            passed=passed, items=items, shard_count=shard_count,
+            duplicate_offers=snap.duplicate_offers,
+            rejected_window_items=snap.rejected_window_records,
+            pad_slots_masked=fin.outcome.reconciliation.pad_slots_masked,
+            weight_max_diff=weight_max_diff,
+            early_guidance_consistent=early_guidance_consistent,
+            wait_branch_observed=g_wait.action == "wait_complete",
+            rollback_voided_pending=rollback_voided_pending,
+            voided_offer_blocked=voided_offer_blocked,
+            shard_elapsed_ms=round(shard_elapsed_ms, 3),
+            direct_elapsed_ms=round(direct_elapsed_ms, 3),
+            shard_peak_memory_kb=round(shard_peak_kb, 2),
+            direct_peak_memory_kb=round(direct_peak_kb, 2),
+            throughput_budget_ok=throughput_budget_ok,
+            memory_budget_ok=memory_budget_ok,
         )

@@ -2,6 +2,7 @@ from .contracts import (
     FaultReplaySummary,
     FiveWayParityReport,
     LinearBenchReport,
+    ShardSessionReplaySummary,
 )
 from .service import BrixReplayVerifier
 
@@ -10,4 +11,5 @@ __all__ = [
     "FaultReplaySummary",
     "FiveWayParityReport",
     "LinearBenchReport",
+    "ShardSessionReplaySummary",
 ]

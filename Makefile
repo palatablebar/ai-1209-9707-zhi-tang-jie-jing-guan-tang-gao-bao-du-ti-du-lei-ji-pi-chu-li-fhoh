@@ -1,6 +1,6 @@
 PYTHONPATH ?= src
 
-.PHONY: test demo bench fault-replay serve
+.PHONY: test demo bench fault-replay shard-replay serve
 
 test:
 	PYTHONPATH=$(PYTHONPATH) python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -13,6 +13,9 @@ bench:
 
 fault-replay:
 	PYTHONPATH=$(PYTHONPATH) python3 -m massecuite_grad.cli fault-replay
+
+shard-replay:
+	PYTHONPATH=$(PYTHONPATH) python3 -m massecuite_grad.cli shard-replay
 
 serve:
 	PYTHONPATH=$(PYTHONPATH) python3 -m massecuite_grad.cli serve --host 0.0.0.0 --port 8000

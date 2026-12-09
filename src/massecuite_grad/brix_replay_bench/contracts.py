@@ -37,3 +37,24 @@ class FaultReplaySummary:
     frozen_batches_after_rollback: tuple[str, ...]
     stale_commit_blocked: bool
     retracted_pan_isolated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ShardSessionReplaySummary:
+    passed: bool
+    items: int
+    shard_count: int
+    duplicate_offers: int
+    rejected_window_items: int
+    pad_slots_masked: int
+    weight_max_diff: float
+    early_guidance_consistent: bool
+    wait_branch_observed: bool
+    rollback_voided_pending: bool
+    voided_offer_blocked: bool
+    shard_elapsed_ms: float
+    direct_elapsed_ms: float
+    shard_peak_memory_kb: float
+    direct_peak_memory_kb: float
+    throughput_budget_ok: bool
+    memory_budget_ok: bool

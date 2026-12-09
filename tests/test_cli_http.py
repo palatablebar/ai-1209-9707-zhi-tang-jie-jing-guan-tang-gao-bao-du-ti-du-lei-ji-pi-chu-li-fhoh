@@ -9,6 +9,7 @@ from massecuite_grad.cli import (
     run_bench_command,
     run_demo_command,
     run_fault_replay_command,
+    run_shard_replay_command,
 )
 from massecuite_grad.http_api import PanHttpRouter, make_http_server
 from massecuite_grad.pan_audit_check import PanCalibrationWorkbench
@@ -112,6 +113,12 @@ class TestCliAndHttp(unittest.TestCase):
         replay = run_fault_replay_command()
         self.assertEqual(replay["mode"], "fault-replay")
         self.assertTrue(replay["passed"])
+
+    def test_cli_shard_replay(self) -> None:
+        result = run_shard_replay_command(items=180, batch_size=16, shard_count=4)
+        self.assertEqual(result["mode"], "shard-replay")
+        self.assertTrue(result["passed"])
+        self.assertLess(result["weight_max_diff"], 1e-9)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,14 @@ def run_fault_replay_command() -> dict[str, object]:
     return {"mode": "fault-replay", **asdict(summary)}
 
 
+def run_shard_replay_command(items: int, batch_size: int, shard_count: int) -> dict[str, object]:
+    verifier = BrixReplayVerifier()
+    summary = verifier.run_shard_session_replay(
+        items=items, batch_size=batch_size, shard_count=shard_count
+    )
+    return {"mode": "shard-replay", **asdict(summary)}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="massecuite-grad",
@@ -70,6 +78,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=50)
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Run fault injection & parity replay")
+
+    shard_p = sub.add_parser(
+        "shard-replay",
+        help="Run sharded intake vs whole-pan direct report equivalence replay",
+    )
+    shard_p.add_argument("--items", type=int, default=1200)
+    shard_p.add_argument("--batch-size", type=int, default=56)
+    shard_p.add_argument("--shard-count", type=int, default=6)
 
     serve_p = sub.add_parser("serve", help="Start HTTP diagnostic & calibration server")
     serve_p.add_argument("--host", default="0.0.0.0")
@@ -90,6 +106,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command in {"fault-replay", "fuzz"}:
         result = run_fault_replay_command()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result["passed"] else 1
+    if args.command == "shard-replay":
+        result = run_shard_replay_command(args.items, args.batch_size, args.shard_count)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result["passed"] else 1
     if args.command == "serve":

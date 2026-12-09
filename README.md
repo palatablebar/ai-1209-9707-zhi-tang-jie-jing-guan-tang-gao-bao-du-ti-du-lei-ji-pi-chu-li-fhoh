@@ -13,7 +13,8 @@
 - `src/massecuite_grad/falsegrain_gate/` — 伪晶异常罐隔离、迟到罐撤回阻断与跨批对拍门控
 - `src/massecuite_grad/sugar_rule_wal/` — SQLite WAL 起晶规则版本账本、检查点快照、幂等提交与乐观锁回滚
 - `src/massecuite_grad/pan_audit_check/` — 归约前后权重对账汇总与全链路编排引擎
-- `src/massecuite_grad/brix_replay_bench/` — 五态切批等价对拍器与 `tracemalloc` 线性吞吐基准
+- `src/massecuite_grad/pan_shard_collect/` — 分片收集会话：分片幂等去重、乱序续报、超窗拒收、收齐落账、回滚作废与起晶指导先发/等齐门控
+- `src/massecuite_grad/brix_replay_bench/` — 五态切批等价对拍器、分片会话对拍回放与 `tracemalloc` 线性吞吐基准
 - `src/massecuite_grad/cli.py` — 命令行入口（`demo` / `bench` / `fault-replay` / `serve`）
 - `src/massecuite_grad/http_api.py` — 标准库 `ThreadingHTTPServer` 诊断与控制 API
 - `tests/` — 分模块单元测试与 CLI/HTTP 冒烟测试
@@ -25,6 +26,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m massecuite_grad.cli demo
 PYTHONPATH=src python3 -m massecuite_grad.cli bench --items 1500 --batch-size 50
 PYTHONPATH=src python3 -m massecuite_grad.cli fault-replay
+PYTHONPATH=src python3 -m massecuite_grad.cli shard-replay
 PYTHONPATH=src python3 -m massecuite_grad.cli serve --host 0.0.0.0 --port 8000
 ```
 

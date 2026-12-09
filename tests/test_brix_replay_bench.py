@@ -61,6 +61,20 @@ class TestBrixReplayBench(unittest.TestCase):
         for w1, w2 in zip(r1.mode_weights["micro_batch"], r2.mode_weights["micro_batch"]):
             self.assertAlmostEqual(w1, w2, places=11)
 
+    def test_shard_session_replay_passes_all_invariants(self) -> None:
+        summary = self.verifier.run_shard_session_replay(items=240, batch_size=14, shard_count=4, seed=51)
+        self.assertTrue(summary.passed)
+        self.assertLess(summary.weight_max_diff, 1e-9)
+        self.assertGreaterEqual(summary.duplicate_offers, 1)
+        self.assertEqual(summary.rejected_window_items, 2)
+        self.assertGreater(summary.pad_slots_masked, 0)
+        self.assertTrue(summary.early_guidance_consistent)
+        self.assertTrue(summary.wait_branch_observed)
+        self.assertTrue(summary.rollback_voided_pending)
+        self.assertTrue(summary.voided_offer_blocked)
+        self.assertTrue(summary.throughput_budget_ok)
+        self.assertTrue(summary.memory_budget_ok)
+
 
 if __name__ == "__main__":
     unittest.main()
